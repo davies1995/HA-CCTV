@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.21.5 — 2026-11-30
+
+### Changed
+
+- Zone manage UX: list shows members in each zone; **Edit** opens **Editing: …** with a full checklist of groups + ungrouped cameras (current members ticked) and **Save** at the bottom
+
 ## 0.21.4 — 2026-11-30
 
 ### Changed

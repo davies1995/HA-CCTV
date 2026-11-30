@@ -87,7 +87,6 @@ import {
   removeZone,
   upsertZone,
   zoneById,
-  zoneSlotCount,
 } from "./zones.js";
 import { DEFAULT_MAX_STREAMS, streamSlots } from "./stream-slots.js";
 import {
@@ -140,6 +139,8 @@ export class CctvView extends LitElement {
     _zoneDraftGroupIds: { state: true },
     /** Ungrouped camera entity ids in the zone draft. */
     _zoneDraftCameraIds: { state: true },
+    /** True while creating/editing a zone (shows checklist + Save). */
+    _zoneDraftOpen: { state: true },
     /** Shared admin cap: max groups/cameras per zone (1–4). */
     _maxCamerasPerZone: { state: true },
     /** TV mode: entity id with priority size; empty = equal aspect pack. */
@@ -221,6 +222,7 @@ export class CctvView extends LitElement {
     this._zoneDraftName = "";
     this._zoneDraftGroupIds = [];
     this._zoneDraftCameraIds = [];
+    this._zoneDraftOpen = false;
     this._maxCamerasPerZone = DEFAULT_MAX_CAMERAS_PER_ZONE;
     this._tvFocusId = "";
     this._forceAspect = {};
@@ -1664,6 +1666,7 @@ export class CctvView extends LitElement {
     this._zoneDraftName = "";
     this._zoneDraftGroupIds = [];
     this._zoneDraftCameraIds = [];
+    this._zoneDraftOpen = true;
     this._manageZonesOpen = true;
   }
 
@@ -1673,7 +1676,16 @@ export class CctvView extends LitElement {
     this._zoneDraftName = zone.name || "";
     this._zoneDraftGroupIds = [...(zone.group_ids || [])];
     this._zoneDraftCameraIds = [...(zone.camera_ids || [])];
+    this._zoneDraftOpen = true;
     this._manageZonesOpen = true;
+  }
+
+  _cancelZoneDraft() {
+    this._zoneDraftOpen = false;
+    this._zoneDraftId = "";
+    this._zoneDraftName = "";
+    this._zoneDraftGroupIds = [];
+    this._zoneDraftCameraIds = [];
   }
 
   _zoneDraftSlotCount() {
@@ -1687,6 +1699,31 @@ export class CctvView extends LitElement {
   _ungroupedCamerasForZoneEdit() {
     const blocked = groupedCameraIds(this._streamGroups);
     return this._cameras().filter((c) => !blocked.has(c.entityId));
+  }
+
+  /**
+   * Human-readable members currently in a zone (group names + ungrouped cams).
+   * @param {import("./zones.js").CameraZone} zone
+   * @returns {string[]}
+   */
+  _zoneMemberLabels(zone) {
+    if (!zone) return [];
+    const labels = [];
+    const byGroup = new Map(
+      (this._streamGroups || []).map((g) => [g.id, g])
+    );
+    for (const gid of zone.group_ids || []) {
+      const g = byGroup.get(gid);
+      labels.push(g?.name || gid);
+    }
+    for (const cid of zone.camera_ids || []) {
+      const state = this.hass?.states?.[cid];
+      const name =
+        state?.attributes?.friendly_name ||
+        String(cid).replace(/^camera\./, "");
+      labels.push(name);
+    }
+    return labels;
   }
 
   _toggleGroupDraftMember(cameraId, memberId, checked) {
@@ -1740,6 +1777,10 @@ export class CctvView extends LitElement {
       this._status = "Only Home Assistant admins can edit zones";
       return;
     }
+    if (!String(this._zoneDraftName || "").trim() && !this._zoneDraftId) {
+      this._status = "Enter a zone name";
+      return;
+    }
     const next = upsertZone(
       this._zones,
       {
@@ -1757,7 +1798,10 @@ export class CctvView extends LitElement {
       zoneById(this._zones, id) ||
       this._zones.find((z) => z.name === String(this._zoneDraftName || "").trim()) ||
       this._zones.at(-1);
-    if (saved) this._editZoneDraft(saved);
+    if (saved) {
+      this._editZoneDraft(saved);
+      this._status = `Saved zone “${saved.name}”`;
+    }
   }
 
   _toggleZoneDraftGroup(groupId, checked) {
@@ -3498,9 +3542,7 @@ export class CctvView extends LitElement {
             type="button"
             @click=${() => {
               this._manageZonesOpen = !this._manageZonesOpen;
-              if (this._manageZonesOpen && !this._zoneDraftName) {
-                this._beginNewZoneDraft();
-              }
+              if (!this._manageZonesOpen) this._cancelZoneDraft();
             }}
           >
             ${this._manageZonesOpen ? "Hide zones" : "Manage zones"}
@@ -3605,51 +3647,90 @@ export class CctvView extends LitElement {
             `
           : nothing}
 
-        ${this._manageZonesOpen
+        ${this._manageZonesOpen ? this._renderManageZones() : nothing}
+      </div>
+    `;
+  }
+
+  /**
+   * Admin zone list + edit checklist (groups + ungrouped cameras).
+   */
+  _renderManageZones() {
+    const max = this._mosaicLimit();
+    const editing = Boolean(this._zoneDraftOpen);
+    const editingLabel = this._zoneDraftId
+      ? `Editing: ${this._zoneDraftName || this._zoneDraftId}`
+      : "New zone";
+    const ungrouped = this._ungroupedCamerasForZoneEdit();
+    return html`
+      <section class="sensor-settings zone-manage" aria-label="Manage zones">
+        <div class="picker-head">
+          <strong>Zones</strong>
+          <span class="hint">
+            Admin only · shared. Each zone lists its groups and ungrouped cameras.
+            Streams already in a group are not listed separately (group = one entity).
+          </span>
+        </div>
+
+        <div class="picker-list zone-list">
+          ${(this._zones || []).length
+            ? (this._zones || []).map((z) => {
+                const members = this._zoneMemberLabels(z);
+                const editingThis = this._zoneDraftOpen && this._zoneDraftId === z.id;
+                return html`
+                  <div class="picker-item zone-list-item ${editingThis ? "zone-list-editing" : ""}">
+                    <span class="picker-name">${z.name}</span>
+                    <span class="picker-id zone-member-list">
+                      ${members.length
+                        ? members.join(" · ")
+                        : "No cameras in this zone"}
+                    </span>
+                    <div class="recording-actions">
+                      <button
+                        class="btn ${editingThis ? "primary" : ""}"
+                        type="button"
+                        @click=${() => this._editZoneDraft(z)}
+                      >
+                        Edit
+                      </button>
+                      <button
+                        class="btn recording-delete"
+                        type="button"
+                        ?disabled=${this._saving}
+                        @click=${() =>
+                          this._persistZones(
+                            removeZone(
+                              this._zones,
+                              z.id,
+                              this._streamGroups,
+                              this._maxCamerasPerZone
+                            )
+                          )}
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+                `;
+              })
+            : html`<p class="hint">No zones yet — create one below.</p>`}
+        </div>
+
+        <div class="sensor-tools zone-list-actions">
+          <button class="btn" type="button" @click=${() => this._beginNewZoneDraft()}>
+            New zone
+          </button>
+        </div>
+
+        ${editing
           ? html`
-              <section class="sensor-settings" aria-label="Manage zones">
+              <div class="zone-edit-panel" aria-label=${editingLabel}>
                 <div class="picker-head">
-                  <strong>Zones</strong>
+                  <strong class="zone-editing-label">${editingLabel}</strong>
                   <span class="hint">
-                    Admin only · shared. Add <strong>camera groups</strong> or
-                    <strong>ungrouped cameras</strong> (streams already in a group
-                    are not listed separately — the group is one entity).
+                    Tick groups and ungrouped cameras in this zone (max ${max}).
+                    Then Save at the bottom.
                   </span>
-                </div>
-                <div class="picker-list">
-                  ${(this._zones || []).map(
-                    (z) => html`
-                      <div class="picker-item">
-                        <span class="picker-name">${z.name}</span>
-                        <span class="picker-id">
-                          ${zoneSlotCount(z)} slot(s) ·
-                          ${(z.group_ids || []).length} group(s) ·
-                          ${(z.camera_ids || []).length} camera(s)
-                        </span>
-                        <div class="recording-actions">
-                          <button class="btn" type="button" @click=${() => this._editZoneDraft(z)}>
-                            Edit
-                          </button>
-                          <button
-                            class="btn recording-delete"
-                            type="button"
-                            ?disabled=${this._saving}
-                            @click=${() =>
-                              this._persistZones(
-                                removeZone(
-                                  this._zones,
-                                  z.id,
-                                  this._streamGroups,
-                                  this._maxCamerasPerZone
-                                )
-                              )}
-                          >
-                            Delete
-                          </button>
-                        </div>
-                      </div>
-                    `
-                  )}
                 </div>
                 <div class="quality-row">
                   <label>
@@ -3662,73 +3743,78 @@ export class CctvView extends LitElement {
                       @input=${(e) => (this._zoneDraftName = e.target.value)}
                     />
                   </label>
-                  <button class="btn" type="button" @click=${() => this._beginNewZoneDraft()}>
-                    New zone
-                  </button>
                 </div>
-                <div class="sensor-candidates">
-                  <p class="hint">
-                    Camera groups (max ${this._mosaicLimit()} slots total)
-                  </p>
-                  ${(this._streamGroups || []).map((g) => {
-                    const checked = (this._zoneDraftGroupIds || []).includes(g.id);
-                    const atCap =
-                      !checked && this._zoneDraftSlotCount() >= this._mosaicLimit();
-                    return html`
-                      <label class="sensor-item ${atCap ? "disabled" : ""}">
-                        <input
-                          type="checkbox"
-                          .checked=${checked}
-                          ?disabled=${this._saving || atCap}
-                          @change=${(e) =>
-                            this._toggleZoneDraftGroup(g.id, e.target.checked)}
-                        />
-                        <span class="sensor-name">${g.name}</span>
-                        <span class="picker-id">${g.members?.length || 0} streams · ${g.id}</span>
-                      </label>
-                    `;
-                  })}
-                  <p class="hint">
-                    Ungrouped cameras (same-camera quality streams stay under their group)
-                  </p>
-                  ${this._ungroupedCamerasForZoneEdit().map((cam) => {
-                    const checked = (this._zoneDraftCameraIds || []).includes(
-                      cam.entityId
-                    );
-                    const atCap =
-                      !checked && this._zoneDraftSlotCount() >= this._mosaicLimit();
-                    return html`
-                      <label class="sensor-item ${atCap ? "disabled" : ""}">
-                        <input
-                          type="checkbox"
-                          .checked=${checked}
-                          ?disabled=${this._saving || atCap}
-                          @change=${(e) =>
-                            this._toggleZoneDraftCamera(
-                              cam.entityId,
-                              e.target.checked
-                            )}
-                        />
-                        <span class="sensor-name">${cam.name}</span>
-                        <span class="picker-id">${cam.entityId}</span>
-                      </label>
-                    `;
-                  })}
+                <div class="sensor-candidates zone-edit-checklist" role="group" aria-label="Zone members">
+                  <p class="kind-filter-title">Camera groups</p>
+                  ${(this._streamGroups || []).length
+                    ? (this._streamGroups || []).map((g) => {
+                        const checked = (this._zoneDraftGroupIds || []).includes(g.id);
+                        const atCap =
+                          !checked && this._zoneDraftSlotCount() >= max;
+                        return html`
+                          <label class="sensor-item ${atCap ? "disabled" : ""}">
+                            <input
+                              type="checkbox"
+                              .checked=${checked}
+                              ?disabled=${this._saving || atCap}
+                              @change=${(e) =>
+                                this._toggleZoneDraftGroup(g.id, e.target.checked)}
+                            />
+                            <span class="sensor-name">${g.name}</span>
+                            <span class="picker-id">${g.members?.length || 0} streams</span>
+                          </label>
+                        `;
+                      })
+                    : html`<p class="hint">No camera groups yet — create groups first, or pick ungrouped cameras below.</p>`}
+                  <p class="kind-filter-title">Ungrouped cameras</p>
+                  ${ungrouped.length
+                    ? ungrouped.map((cam) => {
+                        const checked = (this._zoneDraftCameraIds || []).includes(
+                          cam.entityId
+                        );
+                        const atCap =
+                          !checked && this._zoneDraftSlotCount() >= max;
+                        return html`
+                          <label class="sensor-item ${atCap ? "disabled" : ""}">
+                            <input
+                              type="checkbox"
+                              .checked=${checked}
+                              ?disabled=${this._saving || atCap}
+                              @change=${(e) =>
+                                this._toggleZoneDraftCamera(
+                                  cam.entityId,
+                                  e.target.checked
+                                )}
+                            />
+                            <span class="sensor-name">${cam.name}</span>
+                            <span class="picker-id">${cam.entityId}</span>
+                          </label>
+                        `;
+                      })
+                    : html`<p class="hint">All cameras are in groups (or none found).</p>`}
                 </div>
-                <div class="sensor-tools">
+                <div class="sensor-tools zone-edit-save">
                   <button
                     class="btn primary"
                     type="button"
                     ?disabled=${this._saving}
                     @click=${() => this._saveZoneDraft()}
                   >
-                    ${this._saving ? "Saving…" : "Save zone"}
+                    ${this._saving ? "Saving…" : "Save"}
+                  </button>
+                  <button
+                    class="btn"
+                    type="button"
+                    ?disabled=${this._saving}
+                    @click=${() => this._cancelZoneDraft()}
+                  >
+                    Cancel
                   </button>
                 </div>
-              </section>
+              </div>
             `
           : nothing}
-      </div>
+      </section>
     `;
   }
 
