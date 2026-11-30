@@ -1059,6 +1059,40 @@ export const sharedStyles = css`
     min-width: 4.5rem;
   }
 
+  .zone-list-item.zone-list-editing {
+    outline: 1px solid color-mix(in srgb, var(--cctv-accent) 45%, transparent);
+  }
+
+  .zone-member-list {
+    display: block;
+    margin-top: 0.15rem;
+    line-height: 1.35;
+  }
+
+  .zone-list-actions {
+    margin: 0.35rem 0 0.75rem;
+  }
+
+  .zone-edit-panel {
+    margin-top: 0.85rem;
+    padding-top: 0.85rem;
+    border-top: 1px solid var(--cctv-border);
+  }
+
+  .zone-editing-label {
+    display: block;
+    font-size: 1.05rem;
+  }
+
+  .zone-edit-checklist .kind-filter-title {
+    margin: 0.65rem 0 0.25rem;
+  }
+
+  .zone-edit-save {
+    margin-top: 0.85rem;
+    gap: 0.55rem;
+  }
+
   .tile.tv-focusable .tile-media {
     cursor: pointer;
   }
