@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.21.4 — 2026-11-30
+
+### Changed
+
+- Zone editor: add **camera groups** or **ungrouped cameras**; streams already in a group are not listed separately (group = one entity)
+- Switching zones **fully replaces** the mosaic (unload prior streams; empty zone shows no cameras)
+
 ## 0.21.3 — 2026-11-16
 
 ### Fixed

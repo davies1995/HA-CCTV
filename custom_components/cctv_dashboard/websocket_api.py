@@ -236,7 +236,7 @@ async def ws_set_zones(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Admin-only: save site-wide zones that assign stream groups."""
+    """Admin-only: save site-wide zones (stream groups and/or ungrouped cameras)."""
     store = _store(hass)
     if not store:
         connection.send_error(msg["id"], "not_ready", "CCTV store not ready")

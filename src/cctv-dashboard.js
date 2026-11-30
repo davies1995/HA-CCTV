@@ -2,7 +2,7 @@ import "./panel.js";
 import "./card.js";
 import "./camera-card.js";
 
-export const VERSION = "0.21.3";
+export const VERSION = "0.21.4";
 
 console.info(
   `%c CCTV-DASHBOARD %c ${VERSION} `,
