@@ -1,9 +1,15 @@
 /**
- * Zones: named collections of physical camera stream groups (site-wide).
+ * Zones: named collections of physical camera stream groups and/or
+ * ungrouped camera entities (site-wide).
  */
 
 /**
- * @typedef {{ id: string, name: string, group_ids: string[] }} CameraZone
+ * @typedef {{
+ *   id: string,
+ *   name: string,
+ *   group_ids: string[],
+ *   camera_ids: string[],
+ * }} CameraZone
  */
 
 /** Soft default; callers pass store/settings value when enforcing. */
@@ -21,15 +27,42 @@ export function normalizeMaxCamerasPerZone(raw) {
 }
 
 /**
+ * Entity ids that belong to any stream group (must not be zone camera_ids).
+ * @param {Array<{ members?: string[] }> | null | undefined} groups
+ * @returns {Set<string>}
+ */
+export function groupedCameraIds(groups) {
+  const out = new Set();
+  for (const g of groups || []) {
+    for (const mid of g?.members || []) {
+      const id = String(mid || "").trim();
+      if (id.startsWith("camera.")) out.add(id);
+    }
+  }
+  return out;
+}
+
+/**
+ * Total mosaic slots a zone occupies (one per group + one per ungrouped cam).
+ * @param {CameraZone | null | undefined} zone
+ * @returns {number}
+ */
+export function zoneSlotCount(zone) {
+  if (!zone) return 0;
+  return (zone.group_ids || []).length + (zone.camera_ids || []).length;
+}
+
+/**
  * @param {any} raw
- * @param {Array<{ id?: string }> | null | undefined} [groups]
+ * @param {Array<{ id?: string, members?: string[] }> | null | undefined} [groups]
  * @param {number | null | undefined} [maxCameras]
  * @returns {CameraZone[]}
  */
 export function normalizeZones(raw, groups = null, maxCameras = null) {
-  const valid = new Set(
+  const validGroups = new Set(
     (groups || []).map((g) => String(g?.id || "")).filter(Boolean)
   );
+  const blockedCams = groupedCameraIds(groups);
   const limit = normalizeMaxCamerasPerZone(
     maxCameras == null ? DEFAULT_MAX_CAMERAS_PER_ZONE : maxCameras
   );
@@ -40,12 +73,24 @@ export function normalizeZones(raw, groups = null, maxCameras = null) {
   for (const item of raw) {
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const groupIds = [];
+    const cameraIds = [];
+    let slots = 0;
     for (const gid of item.group_ids || item.groups || []) {
+      if (slots >= limit) break;
       const id = String(gid || "").trim();
       if (!id || groupIds.includes(id)) continue;
-      if (valid.size && !valid.has(id)) continue;
+      if (validGroups.size && !validGroups.has(id)) continue;
       groupIds.push(id);
-      if (groupIds.length >= limit) break;
+      slots += 1;
+    }
+    for (const cid of item.camera_ids || item.cameras || []) {
+      if (slots >= limit) break;
+      const id = String(cid || "").trim();
+      if (!id.startsWith("camera.") || cameraIds.includes(id)) continue;
+      // Streams already in a group are represented by that group only.
+      if (blockedCams.has(id)) continue;
+      cameraIds.push(id);
+      slots += 1;
     }
     const idRaw = String(item.id || "").trim();
     const id =
@@ -60,7 +105,7 @@ export function normalizeZones(raw, groups = null, maxCameras = null) {
       String(item.name || "").trim().slice(0, 64) ||
       id.replace(/^zone_/, "").replace(/_/g, " ") ||
       "Zone";
-    out.push({ id, name, group_ids: groupIds });
+    out.push({ id, name, group_ids: groupIds, camera_ids: cameraIds });
     if (out.length >= 32) break;
   }
   return out;
@@ -89,27 +134,17 @@ export function zonesForGroup(zones, groupId) {
 }
 
 /**
- * Upsert a zone; group_ids must reference known groups when provided.
+ * Upsert a zone; group_ids reference groups; camera_ids are ungrouped only.
  * @param {CameraZone[]} zones
- * @param {{ id?: string, name?: string, group_ids?: string[] }} patch
- * @param {Array<{ id?: string }> | null} [groups]
+ * @param {{ id?: string, name?: string, group_ids?: string[], camera_ids?: string[] }} patch
+ * @param {Array<{ id?: string, members?: string[] }> | null} [groups]
  * @param {number | null | undefined} [maxCameras]
  * @returns {CameraZone[]}
  */
 export function upsertZone(zones, patch, groups = null, maxCameras = null) {
-  const valid = new Set(
-    (groups || []).map((g) => String(g?.id || "")).filter(Boolean)
-  );
   const limit = normalizeMaxCamerasPerZone(
     maxCameras == null ? DEFAULT_MAX_CAMERAS_PER_ZONE : maxCameras
   );
-  const groupIds = [
-    ...new Set(
-      (patch.group_ids || [])
-        .map(String)
-        .filter((id) => id && (!valid.size || valid.has(id)))
-    ),
-  ].slice(0, limit);
   const id =
     String(patch.id || "").trim() ||
     `zone_${String(patch.name || "zone")
@@ -121,7 +156,15 @@ export function upsertZone(zones, patch, groups = null, maxCameras = null) {
     "Zone";
   const without = (zones || []).filter((z) => z.id !== id);
   return normalizeZones(
-    [...without, { id, name, group_ids: groupIds }],
+    [
+      ...without,
+      {
+        id,
+        name,
+        group_ids: patch.group_ids || [],
+        camera_ids: patch.camera_ids || [],
+      },
+    ],
     groups,
     limit
   );
@@ -130,7 +173,7 @@ export function upsertZone(zones, patch, groups = null, maxCameras = null) {
 /**
  * @param {CameraZone[]} zones
  * @param {string} zoneId
- * @param {Array<{ id?: string }> | null} [groups]
+ * @param {Array<{ id?: string, members?: string[] }> | null} [groups]
  * @param {number | null | undefined} [maxCameras]
  * @returns {CameraZone[]}
  */

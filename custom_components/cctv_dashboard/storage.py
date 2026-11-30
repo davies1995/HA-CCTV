@@ -86,17 +86,29 @@ def _normalize_max_cameras_per_zone(raw: Any) -> int:
     return max(1, min(value, MAX_CAMERAS_PER_ZONE_LIMIT))
 
 
+def _grouped_camera_ids(groups: list[dict[str, Any]] | None) -> set[str]:
+    """Camera entity ids that already belong to a stream group."""
+    out: set[str] = set()
+    for group in groups or []:
+        for mid in group.get("members") or []:
+            sid = str(mid or "").strip()
+            if sid.startswith("camera."):
+                out.add(sid)
+    return out
+
+
 def _normalize_zones(
     raw: Any,
     groups: list[dict[str, Any]] | None = None,
     max_cameras: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Named zones that list stream-group ids (admin-managed, site-wide)."""
+    """Named zones: stream groups and/or ungrouped cameras (admin-managed)."""
     valid_groups = {
         str(g.get("id") or "")
         for g in (groups or [])
         if str(g.get("id") or "")
     }
+    blocked_cams = _grouped_camera_ids(groups)
     limit = _normalize_max_cameras_per_zone(
         max_cameras if max_cameras is not None else DEFAULT_MAX_CAMERAS_PER_ZONE
     )
@@ -108,15 +120,29 @@ def _normalize_zones(
         if not isinstance(item, dict):
             continue
         group_ids: list[str] = []
+        camera_ids: list[str] = []
+        slots = 0
         for gid in item.get("group_ids") or item.get("groups") or []:
+            if slots >= limit:
+                break
             sid = str(gid or "").strip()
             if not sid or sid in group_ids:
                 continue
             if valid_groups and sid not in valid_groups:
                 continue
             group_ids.append(sid)
-            if len(group_ids) >= limit:
+            slots += 1
+        for cid in item.get("camera_ids") or item.get("cameras") or []:
+            if slots >= limit:
                 break
+            sid = str(cid or "").strip()
+            if not sid.startswith("camera.") or sid in camera_ids:
+                continue
+            # Grouped streams are represented by their group only.
+            if sid in blocked_cams:
+                continue
+            camera_ids.append(sid)
+            slots += 1
         raw_id = str(item.get("id") or "").strip()
         if raw_id and re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", raw_id):
             zone_id = raw_id
@@ -129,7 +155,14 @@ def _normalize_zones(
         name = str(item.get("name") or "").strip()[:64]
         if not name:
             name = zone_id.removeprefix("zone_").replace("_", " ") or "Zone"
-        out.append({"id": zone_id, "name": name, "group_ids": group_ids})
+        out.append(
+            {
+                "id": zone_id,
+                "name": name,
+                "group_ids": group_ids,
+                "camera_ids": camera_ids,
+            }
+        )
         if len(out) >= 32:
             break
     return out

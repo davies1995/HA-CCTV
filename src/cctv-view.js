@@ -81,11 +81,13 @@ import {
 } from "./stream-groups.js";
 import {
   DEFAULT_MAX_CAMERAS_PER_ZONE,
+  groupedCameraIds,
   normalizeMaxCamerasPerZone,
   normalizeZones,
   removeZone,
   upsertZone,
   zoneById,
+  zoneSlotCount,
 } from "./zones.js";
 import { DEFAULT_MAX_STREAMS, streamSlots } from "./stream-slots.js";
 import {
@@ -136,6 +138,8 @@ export class CctvView extends LitElement {
     _zoneDraftName: { state: true },
     /** @type {string[]} */
     _zoneDraftGroupIds: { state: true },
+    /** Ungrouped camera entity ids in the zone draft. */
+    _zoneDraftCameraIds: { state: true },
     /** Shared admin cap: max groups/cameras per zone (1–4). */
     _maxCamerasPerZone: { state: true },
     /** TV mode: entity id with priority size; empty = equal aspect pack. */
@@ -216,6 +220,7 @@ export class CctvView extends LitElement {
     this._zoneDraftId = "";
     this._zoneDraftName = "";
     this._zoneDraftGroupIds = [];
+    this._zoneDraftCameraIds = [];
     this._maxCamerasPerZone = DEFAULT_MAX_CAMERAS_PER_ZONE;
     this._tvFocusId = "";
     this._forceAspect = {};
@@ -1312,25 +1317,68 @@ export class CctvView extends LitElement {
     }
   }
 
+  /**
+   * Default mosaic entity ids for a zone: high stream per assigned group +
+   * each ungrouped camera_id (capped by mosaic limit).
+   * @param {import("./zones.js").CameraZone | null} zone
+   * @returns {string[]}
+   */
+  _defaultSelectionForZone(zone) {
+    if (!zone) return [];
+    const limit = this._mosaicLimit();
+    /** @type {string[]} */
+    const next = [];
+    const byId = new Map(
+      (this._streamGroups || []).map((g) => [g.id, g])
+    );
+    for (const gid of zone.group_ids || []) {
+      if (next.length >= limit) break;
+      const group = byId.get(gid);
+      if (!group?.members?.length) continue;
+      const preferred =
+        pickHighStreamFromGroup(group.members) || group.members[0];
+      if (preferred && !next.includes(preferred)) next.push(preferred);
+    }
+    for (const cid of zone.camera_ids || []) {
+      if (next.length >= limit) break;
+      const id = String(cid || "");
+      if (!id.startsWith("camera.") || next.includes(id)) continue;
+      next.push(id);
+    }
+    return next;
+  }
+
   async _selectZone(zoneId) {
     const zone = zoneById(this._zones, zoneId);
     this._selectedZoneId = zone?.id || String(zoneId || "");
-    // Keep mosaic picks that belong to this zone's groups; drop others.
-    let next = [...this._visibleIds];
-    if (zone?.group_ids?.length) {
-      const allowed = new Set();
-      for (const g of this._streamGroups || []) {
-        if (!(zone.group_ids || []).includes(g.id)) continue;
-        for (const mid of g.members || []) allowed.add(mid);
-      }
-      next = next.filter((id) => allowed.has(id));
+    // Full replace: unload prior zone streams; mosaic = this zone only (or empty).
+    const next = this._defaultSelectionForZone(zone);
+    this._tvFocusId = "";
+    if (this._detailId && !next.includes(this._detailId)) {
+      this._detailId = null;
     }
-    next = next.slice(0, this._mosaicLimit());
-    if (this._tvFocusId && !next.includes(this._tvFocusId)) {
-      this._tvFocusId = "";
+    if (this._playback) {
+      this._teardownPlaybackMedia({ clearSrc: true });
+      this._playback = null;
+      this._playbackIndex = new Map();
+      this._playbackSeek = new Map();
+      this._playbackDone = new Map();
     }
+    try {
+      streamSlots.releaseAll();
+    } catch (err) {
+      console.warn("CCTV: stream slot reset failed", err);
+    }
+    this._unloadStreamPlayers();
+    this._liveMountGen += 1;
     this._visibleIds = next;
     await this._persistSelection(next);
+    await this.updateComplete;
+    this._wakeLiveStreamPlayers();
+    this._schedulePack();
+    this._status = next.length
+      ? `${zone?.name || "Zone"} · ${next.length} camera${next.length === 1 ? "" : "s"}`
+      : `${zone?.name || "Zone"} · no cameras`;
   }
 
   /**
@@ -1615,6 +1663,7 @@ export class CctvView extends LitElement {
     this._zoneDraftId = "";
     this._zoneDraftName = "";
     this._zoneDraftGroupIds = [];
+    this._zoneDraftCameraIds = [];
     this._manageZonesOpen = true;
   }
 
@@ -1623,7 +1672,21 @@ export class CctvView extends LitElement {
     this._zoneDraftId = zone.id;
     this._zoneDraftName = zone.name || "";
     this._zoneDraftGroupIds = [...(zone.group_ids || [])];
+    this._zoneDraftCameraIds = [...(zone.camera_ids || [])];
     this._manageZonesOpen = true;
+  }
+
+  _zoneDraftSlotCount() {
+    return (
+      (this._zoneDraftGroupIds || []).length +
+      (this._zoneDraftCameraIds || []).length
+    );
+  }
+
+  /** Ungrouped cameras available to add to a zone (not members of any group). */
+  _ungroupedCamerasForZoneEdit() {
+    const blocked = groupedCameraIds(this._streamGroups);
+    return this._cameras().filter((c) => !blocked.has(c.entityId));
   }
 
   _toggleGroupDraftMember(cameraId, memberId, checked) {
@@ -1683,6 +1746,7 @@ export class CctvView extends LitElement {
         id: this._zoneDraftId,
         name: this._zoneDraftName,
         group_ids: this._zoneDraftGroupIds,
+        camera_ids: this._zoneDraftCameraIds,
       },
       this._streamGroups,
       this._maxCamerasPerZone
@@ -1703,7 +1767,7 @@ export class CctvView extends LitElement {
     const max = this._mosaicLimit();
     if (checked) {
       if (next.includes(gid)) return;
-      if (next.length >= max) {
+      if (this._zoneDraftSlotCount() >= max) {
         this._status = `At most ${max} cameras per zone`;
         return;
       }
@@ -1711,7 +1775,27 @@ export class CctvView extends LitElement {
     } else {
       next = next.filter((id) => id !== gid);
     }
-    this._zoneDraftGroupIds = next.slice(0, max);
+    this._zoneDraftGroupIds = next;
+  }
+
+  _toggleZoneDraftCamera(cameraId, checked) {
+    const cid = String(cameraId || "");
+    if (!cid.startsWith("camera.")) return;
+    // Grouped streams are not zone camera options.
+    if (groupedCameraIds(this._streamGroups).has(cid)) return;
+    let next = [...(this._zoneDraftCameraIds || [])];
+    const max = this._mosaicLimit();
+    if (checked) {
+      if (next.includes(cid)) return;
+      if (this._zoneDraftSlotCount() >= max) {
+        this._status = `At most ${max} cameras per zone`;
+        return;
+      }
+      next.push(cid);
+    } else {
+      next = next.filter((id) => id !== cid);
+    }
+    this._zoneDraftCameraIds = next;
   }
 
   _toggleManageGroupMember(memberId, checked) {
@@ -1888,8 +1972,12 @@ export class CctvView extends LitElement {
         this._visibleIds = this._visibleIds.slice(0, limit);
         await this._persistSelection(this._visibleIds);
       }
-      if ((this._zoneDraftGroupIds || []).length > limit) {
-        this._zoneDraftGroupIds = this._zoneDraftGroupIds.slice(0, limit);
+      while (this._zoneDraftSlotCount() > limit) {
+        if ((this._zoneDraftCameraIds || []).length) {
+          this._zoneDraftCameraIds = this._zoneDraftCameraIds.slice(0, -1);
+        } else if ((this._zoneDraftGroupIds || []).length) {
+          this._zoneDraftGroupIds = this._zoneDraftGroupIds.slice(0, -1);
+        } else break;
       }
       this._status = `Max cameras per zone set to ${this._maxCamerasPerZone}`;
     } catch (err) {
@@ -3108,7 +3196,8 @@ export class CctvView extends LitElement {
   }
 
   /**
-   * Picker rows for the active zone: groups in zone (+ ungrouped cams when no zones).
+   * Picker rows for the active zone: assigned groups + assigned ungrouped cams.
+   * When no zones exist, show all groups and remaining ungrouped cameras.
    * @param {ReturnType<typeof listCameras>} cameras
    */
   _pickerRows(cameras) {
@@ -3117,6 +3206,9 @@ export class CctvView extends LitElement {
     const activeZone = zoneById(zones, this._selectedZoneId);
     const allowedGroupIds = activeZone
       ? new Set(activeZone.group_ids || [])
+      : null;
+    const allowedCameraIds = activeZone
+      ? new Set(activeZone.camera_ids || [])
       : null;
     const seen = new Set();
     /** @type {Array<{ type: "group", group: any, members: any[], selectedId: string | null } | { type: "camera", cam: any }>} */
@@ -3134,8 +3226,18 @@ export class CctvView extends LitElement {
       rows.push({ type: "group", group, members, selectedId });
     }
 
-    // Ungrouped streams only when no zones configured (or zone has no groups yet).
-    if (!zones.length) {
+    if (zones.length) {
+      // Zone mode: only ungrouped cameras explicitly assigned to this zone.
+      for (const cid of allowedCameraIds || []) {
+        if (seen.has(cid)) continue;
+        const cam =
+          byId.get(cid) || cameraFromState(cid, this.hass?.states?.[cid]);
+        if (!cam) continue;
+        seen.add(cid);
+        rows.push({ type: "camera", cam });
+      }
+    } else {
+      // No zones: all ungrouped cameras (grouped streams appear via their group).
       for (const cam of cameras) {
         if (seen.has(cam.entityId)) continue;
         seen.add(cam.entityId);
@@ -3192,7 +3294,7 @@ export class CctvView extends LitElement {
 
         <div class="picker-list">
           ${!rows.length
-            ? html`<p class="empty">No camera groups in this zone.</p>`
+            ? html`<p class="empty">No cameras in this zone.</p>`
             : rows.map((row) => {
                 if (row.type === "group") {
                   const selectedId = row.selectedId;
@@ -3508,14 +3610,22 @@ export class CctvView extends LitElement {
               <section class="sensor-settings" aria-label="Manage zones">
                 <div class="picker-head">
                   <strong>Zones</strong>
-                  <span class="hint">Admin only · shared. Assign camera groups to a zone; users switch zones above.</span>
+                  <span class="hint">
+                    Admin only · shared. Add <strong>camera groups</strong> or
+                    <strong>ungrouped cameras</strong> (streams already in a group
+                    are not listed separately — the group is one entity).
+                  </span>
                 </div>
                 <div class="picker-list">
                   ${(this._zones || []).map(
                     (z) => html`
                       <div class="picker-item">
                         <span class="picker-name">${z.name}</span>
-                        <span class="picker-id">${(z.group_ids || []).length} group(s)</span>
+                        <span class="picker-id">
+                          ${zoneSlotCount(z)} slot(s) ·
+                          ${(z.group_ids || []).length} group(s) ·
+                          ${(z.camera_ids || []).length} camera(s)
+                        </span>
                         <div class="recording-actions">
                           <button class="btn" type="button" @click=${() => this._editZoneDraft(z)}>
                             Edit
@@ -3558,13 +3668,12 @@ export class CctvView extends LitElement {
                 </div>
                 <div class="sensor-candidates">
                   <p class="hint">
-                    Groups in this zone (max ${this._mosaicLimit()})
+                    Camera groups (max ${this._mosaicLimit()} slots total)
                   </p>
                   ${(this._streamGroups || []).map((g) => {
                     const checked = (this._zoneDraftGroupIds || []).includes(g.id);
                     const atCap =
-                      !checked &&
-                      (this._zoneDraftGroupIds || []).length >= this._mosaicLimit();
+                      !checked && this._zoneDraftSlotCount() >= this._mosaicLimit();
                     return html`
                       <label class="sensor-item ${atCap ? "disabled" : ""}">
                         <input
@@ -3575,7 +3684,33 @@ export class CctvView extends LitElement {
                             this._toggleZoneDraftGroup(g.id, e.target.checked)}
                         />
                         <span class="sensor-name">${g.name}</span>
-                        <span class="picker-id">${g.id}</span>
+                        <span class="picker-id">${g.members?.length || 0} streams · ${g.id}</span>
+                      </label>
+                    `;
+                  })}
+                  <p class="hint">
+                    Ungrouped cameras (same-camera quality streams stay under their group)
+                  </p>
+                  ${this._ungroupedCamerasForZoneEdit().map((cam) => {
+                    const checked = (this._zoneDraftCameraIds || []).includes(
+                      cam.entityId
+                    );
+                    const atCap =
+                      !checked && this._zoneDraftSlotCount() >= this._mosaicLimit();
+                    return html`
+                      <label class="sensor-item ${atCap ? "disabled" : ""}">
+                        <input
+                          type="checkbox"
+                          .checked=${checked}
+                          ?disabled=${this._saving || atCap}
+                          @change=${(e) =>
+                            this._toggleZoneDraftCamera(
+                              cam.entityId,
+                              e.target.checked
+                            )}
+                        />
+                        <span class="sensor-name">${cam.name}</span>
+                        <span class="picker-id">${cam.entityId}</span>
                       </label>
                     `;
                   })}
